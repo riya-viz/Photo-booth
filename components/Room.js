@@ -3,10 +3,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Intro from './Intro';
 import YouTubePlayer from './YouTubePlayer';
+import Decorate from './Decorate';
 import { api } from '@/lib/api';
-import { setupCanvas, drawStrip, makePreview, toHalf, loadImg, beep, sleep } from '@/lib/strip';
+import { setupCanvas, drawStrip, makePreview, toHalf, loadImg, beep, sleep, hitTest, defaultStyle, W, H } from '@/lib/strip';
 
 const sideKey = code => `pb-side-${code}`;
+const decorKey = code => `pb-decor-${code}`;
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} },
@@ -20,6 +22,7 @@ export default function Room({ code }) {
     side: 'R', imgs: { L: [], R: [] }, photos: { L: [], R: [] },
     meta: { nameL: '', cityL: '', nameR: '', cityR: '', song: '', line: '', videoId: '', start: 0 },
     live: false, active: -1, stopped: false, stream: null, raf: 0, actx: null,
+    style: defaultStyle, decor: [], sel: null,
   }).current;
 
   const [intro, setIntro] = useState(true);
@@ -35,6 +38,15 @@ export default function Room({ code }) {
   const [tapHint, setTapHint] = useState(false);
   const [otherDone, setOtherDone] = useState(false);
   const [shareUrl, setShareUrl] = useState('');
+  // decorate
+  const [style, setStyle] = useState(defaultStyle);
+  const [decor, setDecor] = useState([]);
+  const [sel, setSel] = useState(null);
+  const [decoColor, setDecoColor] = useState('#ffffff');
+  const [decoSize, setDecoSize] = useState(34);
+  const [canUndo, setCanUndo] = useState(false);
+  const hist = useRef([]);
+  const drag = useRef(null);
 
   // Show the intro once per browser tab.
   useLayoutEffect(() => {
@@ -51,6 +63,7 @@ export default function Room({ code }) {
     drawStrip(ctxRef.current, {
       imgs: S.imgs, meta: S.meta, live: S.live, active: S.active, side: S.side,
       preview: S.live ? makePreview(videoRef.current) : null,
+      style: S.style, decor: S.decor, selected: S.sel,
     });
   };
 
@@ -121,6 +134,113 @@ export default function Room({ code }) {
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, code]);
+
+  // Decorations: restore this device's saved design once the strip is complete...
+  useEffect(() => {
+    if (view !== 'done') return;
+    try {
+      const v = JSON.parse(store.get(decorKey(code)) || 'null');
+      if (v) { setStyle({ ...defaultStyle, ...v.style }); setDecor(Array.isArray(v.decor) ? v.decor : []); }
+    } catch {}
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, code]);
+
+  // ...and keep the canvas + saved copy in sync with every change.
+  useEffect(() => {
+    S.style = style; S.decor = decor; S.sel = sel;
+    redraw();
+    if (view === 'done') store.set(decorKey(code), JSON.stringify({ style, decor }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [style, decor, sel, view, code]);
+
+  const pushHist = () => {
+    hist.current.push(JSON.stringify(decor));
+    if (hist.current.length > 50) hist.current.shift();
+    setCanUndo(true);
+  };
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+
+  function addSticker(s) {
+    pushHist();
+    const it = {
+      id: newId(), type: 'sticker', value: s + '\uFE0E', color: decoColor, size: decoSize,
+      x: W / 2 + (Math.random() - 0.5) * 220, y: 60 + Math.random() * (H - 200),
+    };
+    setDecor(d => [...d, it]); setSel(it.id);
+  }
+  function addText(t) {
+    pushHist();
+    const it = { id: newId(), type: 'text', value: t, font: style.font, color: decoColor, size: Math.max(decoSize, 28), x: W / 2, y: H / 2 };
+    setDecor(d => [...d, it]); setSel(it.id);
+  }
+  function removeSel() {
+    if (!sel) return;
+    pushHist(); setDecor(d => d.filter(it => it.id !== sel)); setSel(null);
+  }
+  function clearDecor() {
+    if (!decor.length) return;
+    pushHist(); setDecor([]); setSel(null);
+  }
+  function undo() {
+    const prev = hist.current.pop();
+    if (prev !== undefined) { setDecor(JSON.parse(prev)); setSel(null); }
+    setCanUndo(hist.current.length > 0);
+  }
+  function changeColor(c) {
+    setDecoColor(c);
+    if (sel) { pushHist(); setDecor(d => d.map(it => (it.id === sel ? { ...it, color: c } : it))); }
+  }
+  function changeSize(n) {
+    setDecoSize(n);
+    if (sel) setDecor(d => d.map(it => (it.id === sel ? { ...it, size: n } : it)));
+  }
+
+  // Drag stickers on the strip (mouse + touch).
+  function toStrip(e) {
+    const r = cvRef.current.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H };
+  }
+  function onPointerDown(e) {
+    if (view !== 'done') return;
+    const p = toStrip(e);
+    const id = hitTest(ctxRef.current, S.decor, p.x, p.y);
+    setSel(id);
+    if (!id) return;
+    const it = S.decor.find(d => d.id === id);
+    pushHist();
+    drag.current = { id, dx: p.x - it.x, dy: p.y - it.y };
+    try { cvRef.current.setPointerCapture(e.pointerId); } catch {}
+    e.preventDefault();
+  }
+  function onPointerMove(e) {
+    const g = drag.current;
+    if (!g) return;
+    const p = toStrip(e);
+    const x = Math.max(0, Math.min(W, p.x - g.dx)), y = Math.max(0, Math.min(H, p.y - g.dy));
+    setDecor(d => d.map(it => (it.id === g.id ? { ...it, x, y } : it)));
+  }
+  const onPointerUp = () => { drag.current = null; };
+
+  // Arrow keys nudge, Delete removes the selected sticker.
+  useEffect(() => {
+    if (view !== 'done') return;
+    const onKey = e => {
+      if (!S.sel || /INPUT|TEXTAREA|SELECT/.test((document.activeElement && document.activeElement.tagName) || '')) return;
+      const step = e.shiftKey ? 10 : 2;
+      let dx = 0, dy = 0;
+      if (e.key === 'ArrowLeft') dx = -step;
+      else if (e.key === 'ArrowRight') dx = step;
+      else if (e.key === 'ArrowUp') dy = -step;
+      else if (e.key === 'ArrowDown') dy = step;
+      else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removeSel(); return; }
+      else return;
+      e.preventDefault();
+      setDecor(d => d.map(it => (it.id === S.sel ? { ...it, x: it.x + dx, y: it.y + dy } : it)));
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, decor, sel]);
 
   function onField(k, v) {
     const f = { ...form, [k]: v };
@@ -250,7 +370,10 @@ export default function Room({ code }) {
 
   // iPhone/Android: share sheet with the image ("Save Image" → Photos). Laptop: normal download.
   function saveStrip() {
+    const keep = S.sel;
+    S.sel = null; redraw(); // no dashed selection box in the saved image
     cvRef.current.toBlob(async blob => {
+      S.sel = keep; redraw();
       const name = `${S.meta.cityL || 'city'}-${S.meta.cityR || 'city'}-photobooth.png`.toLowerCase().replace(/\s+/g, '-');
       const file = new File([blob], name, { type: 'image/png' });
       if (navigator.maxTouchPoints > 0 && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -371,7 +494,7 @@ export default function Room({ code }) {
               <div className="tag">strip complete · room {code}</div>
               <div className="star">★</div>
               <h1>2 cities<br />1 strip</h1>
-              <p className="small">Save it, post it, keep it forever.</p>
+              <p className="small">Decorate it with colours, stickers and a caption, then save it.</p>
               <div className="btns">
                 <button onClick={saveStrip}>Save strip</button>
                 <button className="ghost" onClick={shareRoom}>{copied === 'link' ? 'Copied ✓' : 'Share'}</button>
@@ -382,21 +505,33 @@ export default function Room({ code }) {
         </section>
 
         <div className="stripbox" ref={stripBoxRef}>
-          <canvas ref={cvRef} id="strip" aria-label="Photo strip" />
+          <canvas ref={cvRef} id="strip" aria-label="Photo strip" className={view === 'done' ? 'decorating' : ''}
+            onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} />
           <div className="count">{count}</div>
         </div>
 
         <section className="song">
-          <div className="tag">now playing</div>
-          <h2>{meta.line || meta.song || 'One song, two cities'}</h2>
-          <div className="bar"><i style={{ width: `${(prog / 4) * 100}%` }} /></div>
-          {meta.song && <p className="small songname">♪ {meta.song}</p>}
-          {meta.videoId && (
-            <div className="ytbox">
-              <YouTubePlayer ref={ytRef} videoId={meta.videoId} start={meta.start} />
-            </div>
+          {view === 'done' ? (
+            <Decorate
+              style={style} onStyle={patch => setStyle(st => ({ ...st, ...patch }))}
+              color={decoColor} onColor={changeColor} size={decoSize} onSize={changeSize}
+              onSticker={addSticker} onText={addText} selected={sel}
+              onRemove={removeSel} onUndo={undo} onClear={clearDecor} canUndo={canUndo}
+            />
+          ) : (
+            <>
+            <div className="tag">now playing</div>
+            <h2>{meta.line || meta.song || 'One song, two cities'}</h2>
+            <div className="bar"><i style={{ width: `${(prog / 4) * 100}%` }} /></div>
+            {meta.song && <p className="small songname">♪ {meta.song}</p>}
+            {meta.videoId && (
+              <div className="ytbox">
+                <YouTubePlayer ref={ytRef} videoId={meta.videoId} start={meta.start} />
+              </div>
+            )}
+            {tapHint && <p className="hint">Song not playing? Tap ▶ on the video once.</p>}
+            </>
           )}
-          {tapHint && <p className="hint">Song not playing? Tap ▶ on the video once.</p>}
         </section>
 
         <div className="flash" ref={flashRef} />
